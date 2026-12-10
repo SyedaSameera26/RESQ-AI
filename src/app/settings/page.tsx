@@ -1,15 +1,28 @@
 "use client";
 
 import React, { useState } from "react";
-import { RotateCcw, Save, ShieldAlert } from "lucide-react";
+import { Database, RefreshCw, RotateCcw, Save, ShieldAlert } from "lucide-react";
 import { useResq } from "@/context/ResqContext";
+import { TableHealthStatus } from "@/lib/supabase";
 import { resqDataService } from "@/services/dataService";
-import { Card, ConfirmDialog, PageHeader } from "@/components/ui/Primitives";
+import { Card, ConfirmDialog, PageHeader, StatusBadge } from "@/components/ui/Primitives";
 
 export default function SettingsPage() {
-  const { state, updateSettings, resetDemoData } = useResq();
+  const {
+    state,
+    dataMode,
+    tableStatuses,
+    loading,
+    refreshFromSupabase,
+    updateSettings,
+    resetDemoData,
+    pushToast,
+  } = useResq();
   const [form, setForm] = useState(state.settings);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [testingDb, setTestingDb] = useState(false);
+  const [diagResults, setDiagResults] = useState<TableHealthStatus[]>(tableStatuses);
+  const [diagCheckedAt, setDiagCheckedAt] = useState<string | null>(null);
 
   const integrationStatus = resqDataService.getIntegrationStatus();
 
@@ -18,12 +31,36 @@ export default function SettingsPage() {
     updateSettings(form);
   };
 
+  const handleTestConnection = async () => {
+    setTestingDb(true);
+    try {
+      const report = await resqDataService.testConnection();
+      setDiagResults(report.tables);
+      setDiagCheckedAt(report.checkedAt);
+      pushToast({
+        title: report.configured
+          ? report.reachable
+            ? "Supabase connection probe completed"
+            : "Supabase unreachable"
+          : "Supabase env vars not configured locally",
+        description: report.configured
+          ? "Review per-table status and RLS diagnostics below."
+          : "Using localStorage + seed fallback until NEXT_PUBLIC_SUPABASE_URL & ANON_KEY are set.",
+        variant: report.configured && report.reachable ? "info" : "warning",
+      });
+    } finally {
+      setTestingDb(false);
+    }
+  };
+
+  const shownTables = diagResults.length > 0 ? diagResults : tableStatuses;
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Settings"
-        subtitle="Manage operator profile, demo persistence, integration status, and platform metadata."
-        badge="Demo Configuration"
+        subtitle="Manage operator profile, Supabase database diagnostics, persistence fallback, and platform metadata."
+        badge={dataMode === "supabase" ? "Supabase Mode" : "Demo Fallback Mode"}
       />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -80,15 +117,83 @@ export default function SettingsPage() {
           </form>
         </Card>
 
-        {/* Demo Data Reset & Integration Overview */}
+        {/* Supabase Diagnostics & Integration Overview */}
         <div className="space-y-5">
+          <Card className="p-5 border-cyan-500/30">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-2">
+                <Database className="w-4 h-4 text-cyan-400" />
+                <h2 className="text-sm font-semibold text-white">
+                  Supabase Database Diagnostics
+                </h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={testingDb}
+                  onClick={handleTestConnection}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-xs font-medium disabled:opacity-60"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  {testingDb ? "Testing..." : "Test Connection"}
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void refreshFromSupabase()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+                  Sync Now
+                </button>
+              </div>
+            </div>
+
+            <div className="text-xs text-slate-400 mb-3">
+              Project URL:{" "}
+              <code className="text-cyan-300">
+                {integrationStatus.supabaseUrl || "Not set in local environment"}
+              </code>
+              {diagCheckedAt && (
+                <span className="ml-2 text-[11px] text-slate-500">
+                  (Checked {new Date(diagCheckedAt).toLocaleTimeString()})
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-2 text-xs">
+              {shownTables.map((t) => (
+                <div
+                  key={t.table}
+                  className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-slate-100">{t.table}</span>
+                    <StatusBadge
+                      value={
+                        t.status === "connected"
+                          ? "Optimal"
+                          : t.status === "rls_blocked" || t.status === "missing_table"
+                            ? "Warning"
+                            : "Pending"
+                      }
+                    />
+                  </div>
+                  <div className="text-[11px] text-slate-400">{t.message}</div>
+                  {t.policyHint && (
+                    <div className="text-[11px] text-amber-300">{t.policyHint}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </Card>
+
           <Card className="p-5 border-rose-500/30">
-            <h2 className="text-sm font-semibold text-white">Demo Environment & Reset</h2>
+            <h2 className="text-sm font-semibold text-white">Local Cache & Demo Reset</h2>
             <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-              Changes made during your demonstration are persisted locally in{" "}
-              <code className="text-cyan-300">localStorage</code>. Resetting restores the original
-              seeded dataset (12 Active Emergencies, 3 Critical, 8,450 Available Units, 28 Active Vehicles,
-              9 Pending Orders, 46 Completed Deliveries).
+              When Supabase is unavailable or tables are empty, RESQ AI safely falls back to{" "}
+              <code className="text-cyan-300">localStorage</code> seeded data. Resetting restores the
+              original seeded fallback cache and re-syncs if Supabase is connected.
             </p>
             <button
               type="button"
@@ -96,7 +201,7 @@ export default function SettingsPage() {
               className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              Reset Demo Data
+              Reset Demo Fallback Data
             </button>
           </Card>
 
@@ -106,13 +211,9 @@ export default function SettingsPage() {
             </h2>
             <div className="space-y-2 text-xs">
               <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex justify-between">
-                <span className="text-slate-300">Data Persistence Service</span>
-                <span className="text-cyan-300 font-mono">LocalStorage Demo Mode</span>
-              </div>
-              <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex justify-between">
-                <span className="text-slate-300">Firebase / Firestore</span>
-                <span className="text-amber-300 font-mono">
-                  {integrationStatus.firebaseConfigured ? "Env Configured" : "Simulated Demo Fallback"}
+                <span className="text-slate-300">Supabase Postgres (5 tables)</span>
+                <span className="text-cyan-300 font-mono">
+                  {integrationStatus.supabaseConfigured ? "Env Configured" : "Fallback to LocalStorage"}
                 </span>
               </div>
               <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex justify-between">
@@ -143,8 +244,8 @@ export default function SettingsPage() {
               </div>
             </div>
             <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-              Built as an end-to-end disaster relief & supply chain coordination swarm demonstration
-              keeping human Duty Officers in command of every dispatch decision.
+              Built as an end-to-end disaster relief & supply chain coordination swarm keeping human
+              Duty Officers in command of every dispatch decision.
             </p>
           </Card>
         </div>
@@ -154,9 +255,9 @@ export default function SettingsPage() {
         open={confirmReset}
         onClose={() => setConfirmReset(false)}
         onConfirm={resetDemoData}
-        title="Reset Demo Data"
-        message="This will clear all local changes and restore the original seeded RESQ AI operational dataset. Continue?"
-        confirmLabel="Restore Seed Data"
+        title="Reset Local Demo Cache"
+        message="This will restore the original seeded fallback dataset in localStorage and re-sync with Supabase if configured. Continue?"
+        confirmLabel="Restore Fallback Data"
         danger
       />
     </div>

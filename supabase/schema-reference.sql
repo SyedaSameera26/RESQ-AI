@@ -1,0 +1,98 @@
+-- RESQ AI — Reference Schema & Authenticated RLS Policies
+-- Note: Do NOT disable RLS or create insecure public write policies.
+-- This file documents the expected table columns and secure authenticated-user policies
+-- for: emergencies, inventory, suppliers, fleet, and relief_orders.
+
+-- Expected tables (if already created in Supabase, verify column compatibility):
+-- 1. public.emergencies (
+--      id text primary key,
+--      title text not null,
+--      category text not null,
+--      description text,
+--      location text not null,
+--      region text,
+--      severity text not null,
+--      people_affected integer not null default 0,
+--      required_resources jsonb default '[]'::jsonb,
+--      reported_at timestamptz default now(),
+--      priority_score integer default 50,
+--      status text not null default 'Active',
+--      weather_risk text default 'Moderate',
+--      map_x numeric,
+--      map_y numeric
+--    )
+-- 2. public.inventory (
+--      id text primary key,
+--      name text not null,
+--      category text not null,
+--      total_stock integer not null default 0,
+--      available_stock integer not null default 0,
+--      reserved_stock integer not null default 0,
+--      min_threshold integer not null default 100,
+--      unit text not null default 'units',
+--      warehouse text not null,
+--      stock_status text not null default 'Optimal'
+--    )
+-- 3. public.suppliers (
+--      id text primary key,
+--      name text not null,
+--      location text not null,
+--      contact_person text,
+--      phone text,
+--      email text,
+--      categories jsonb default '[]'::jsonb,
+--      max_capacity_per_day integer default 1000,
+--      available_capacity integer default 500,
+--      availability_status text default 'Available',
+--      reliability_score integer default 90,
+--      response_time_hrs numeric default 2.5,
+--      map_x numeric,
+--      map_y numeric
+--    )
+-- 4. public.fleet (
+--      id text primary key,
+--      call_sign text not null,
+--      type text not null,
+--      capacity_units integer not null default 500,
+--      driver_name text,
+--      driver_phone text,
+--      current_location text,
+--      assigned_order_id text,
+--      status text not null default 'Available',
+--      map_x numeric,
+--      map_y numeric
+--    )
+-- 5. public.relief_orders (
+--      id text primary key,
+--      incident_id text,
+--      incident_title text,
+--      items jsonb default '[]'::jsonb,
+--      supplier_id text,
+--      supplier_name text,
+--      vehicle_id text,
+--      vehicle_call_sign text,
+--      destination text not null,
+--      priority text not null default 'High',
+--      status text not null default 'Pending',
+--      approved_by text,
+--      approved_at timestamptz,
+--      created_at timestamptz default now(),
+--      updated_at timestamptz default now(),
+--      notes text,
+--      route_summary text,
+--      timeline jsonb default '[]'::jsonb
+--    )
+
+-- Secure RLS Pattern (keep RLS enabled; scope writes to authenticated operators):
+alter table public.emergencies enable row level security;
+alter table public.inventory enable row level security;
+alter table public.suppliers enable row level security;
+alter table public.fleet enable row level security;
+alter table public.relief_orders enable row level security;
+
+-- Example authenticated-only policies (run in Supabase SQL Editor if policies are missing):
+-- create policy "Authenticated operators can read emergencies"
+--   on public.emergencies for select to authenticated using (true);
+-- create policy "Authenticated operators can write emergencies"
+--   on public.emergencies for all to authenticated using (true) with check (true);
+-- (Repeat similarly for inventory, suppliers, fleet, relief_orders)

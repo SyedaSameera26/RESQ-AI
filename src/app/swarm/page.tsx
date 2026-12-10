@@ -92,9 +92,9 @@ export default function SwarmPage() {
     });
   };
 
-  const handleSubmitOrder = () => {
+  const handleSubmitOrder = async () => {
     if (!activeRun) return;
-    const res = submitSwarmPlanAsOrder(activeRun.id);
+    const res = await submitSwarmPlanAsOrder(activeRun.id);
     if (res.ok && res.data) {
       setActiveRun({ ...activeRun, proposedOrderId: res.data.id });
     }

@@ -35,6 +35,7 @@ export default function SuppliersPage() {
   const [editing, setEditing] = useState<Supplier | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Supplier | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const [form, setForm] = useState({
     name: "",
@@ -113,19 +114,27 @@ export default function SuppliersPage() {
     }));
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const parsed = supplierSchema.safeParse(form);
     if (!parsed.success) {
       setFormError(parsed.error.issues[0]?.message ?? "Invalid supplier data.");
       return;
     }
-    if (editing) {
-      updateSupplier(editing.id, parsed.data);
-    } else {
-      createSupplier(parsed.data);
+    setSaving(true);
+    try {
+      const res = editing
+        ? await updateSupplier(editing.id, parsed.data)
+        : await createSupplier(parsed.data);
+      if (!res.ok) {
+        setFormError(res.error ?? "Failed to save supplier.");
+        return;
+      }
+      setModalOpen(false);
+    } finally {
+      setSaving(false);
     }
-    setModalOpen(false);
   };
 
   return (
@@ -470,9 +479,10 @@ export default function SuppliersPage() {
             </button>
             <button
               type="submit"
-              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold"
+              disabled={saving}
+              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-semibold"
             >
-              {editing ? "Save Supplier" : "Add Supplier"}
+              {saving ? "Saving..." : editing ? "Save Supplier" : "Add Supplier"}
             </button>
           </div>
         </form>

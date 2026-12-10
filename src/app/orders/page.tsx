@@ -59,6 +59,7 @@ export default function OrdersPage() {
   const [dispatchVehicleId, setDispatchVehicleId] = useState("");
   const [cancelTarget, setCancelTarget] = useState<ReliefOrder | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -149,47 +150,57 @@ export default function OrdersPage() {
     setCreateOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
-    if (editingOrder) {
-      const res = updatePendingOrder(editingOrder.id, {
-        quantity: Number(form.quantity),
-        supplierId: form.supplierId || null,
-        destination: form.destination,
-        priority: form.priority,
-        notes: form.notes,
+    setSaving(true);
+    try {
+      if (editingOrder) {
+        const res = await updatePendingOrder(editingOrder.id, {
+          quantity: Number(form.quantity),
+          supplierId: form.supplierId || null,
+          destination: form.destination,
+          priority: form.priority,
+          notes: form.notes,
+        });
+        if (!res.ok) {
+          setFormError(res.error ?? "Failed to update order.");
+          return;
+        }
+        setCreateOpen(false);
+        return;
+      }
+
+      const parsed = reliefOrderSchema.safeParse(form);
+      if (!parsed.success) {
+        setFormError(parsed.error.issues[0]?.message ?? "Invalid order fields.");
+        return;
+      }
+      const res = await createReliefOrder({
+        ...parsed.data,
+        supplierId: parsed.data.supplierId || null,
       });
       if (!res.ok) {
-        setFormError(res.error ?? "Failed to update order.");
+        setFormError(res.error ?? "Unable to create order.");
         return;
       }
       setCreateOpen(false);
-      return;
+    } finally {
+      setSaving(false);
     }
-
-    const parsed = reliefOrderSchema.safeParse(form);
-    if (!parsed.success) {
-      setFormError(parsed.error.issues[0]?.message ?? "Invalid order fields.");
-      return;
-    }
-    const res = createReliefOrder({
-      ...parsed.data,
-      supplierId: parsed.data.supplierId || null,
-    });
-    if (!res.ok) {
-      setFormError(res.error ?? "Unable to create order.");
-      return;
-    }
-    setCreateOpen(false);
   };
 
-  const handleDispatchConfirm = (e: React.FormEvent) => {
+  const handleDispatchConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!dispatchTarget) return;
-    const res = dispatchOrder(dispatchTarget.id, dispatchVehicleId || undefined);
-    if (res.ok) {
-      setDispatchTarget(null);
+    setSaving(true);
+    try {
+      const res = await dispatchOrder(dispatchTarget.id, dispatchVehicleId || undefined);
+      if (res.ok) {
+        setDispatchTarget(null);
+      }
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -634,9 +645,10 @@ export default function OrdersPage() {
             </button>
             <button
               type="submit"
-              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold"
+              disabled={saving}
+              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-semibold"
             >
-              {editingOrder ? "Update Order" : "Submit Relief Order"}
+              {saving ? "Saving..." : editingOrder ? "Update Order" : "Submit Relief Order"}
             </button>
           </div>
         </form>

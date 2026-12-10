@@ -81,8 +81,19 @@ class WorkspaceErrorBoundary extends Component<
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { state, toasts, dismissToast, markNotificationRead, markAllNotificationsRead } =
-    useResq();
+  const {
+    state,
+    loading,
+    syncError,
+    dataMode,
+    tableStatuses,
+    clearSyncError,
+    refreshFromSupabase,
+    toasts,
+    dismissToast,
+    markNotificationRead,
+    markAllNotificationsRead,
+  } = useResq();
 
   const [collapsed, setCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -245,16 +256,52 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Persistent Demo Environment Banner */}
+        {/* Persistent Environment Banner */}
         <div className="bg-gradient-to-r from-blue-950/90 via-[#0d1c36] to-cyan-950/80 border-b border-cyan-500/25 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <div className="flex items-center gap-2 font-semibold tracking-wider text-cyan-300">
-            <span className="inline-block w-2 h-2 rounded-full bg-cyan-400" />
-            DEMO ENVIRONMENT — SIMULATED OPERATIONAL DATA
+            <span
+              className={`inline-block w-2 h-2 rounded-full ${
+                dataMode === "supabase" ? "bg-emerald-400" : "bg-cyan-400"
+              }`}
+            />
+            {dataMode === "supabase"
+              ? `SUPABASE INTEGRATED (${tableStatuses.filter((t) => t.status === "connected").length}/5 TABLES LIVE${
+                  tableStatuses.some((t) => t.status !== "connected") ? " — FALLBACK ACTIVE" : ""
+                })`
+              : "DEMO ENVIRONMENT — SIMULATED OPERATIONAL DATA"}
           </div>
-          <div className="text-slate-400 hidden sm:block">
-            Intelligent Coordination. Faster Relief. Better Outcomes.
+          <div className="flex items-center gap-3 text-slate-400">
+            {loading && <span className="text-cyan-300">Syncing database...</span>}
+            <span className="hidden sm:inline">
+              Intelligent Coordination. Faster Relief. Better Outcomes.
+            </span>
           </div>
         </div>
+
+        {syncError && (
+          <div className="bg-rose-950/70 border-b border-rose-500/40 px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200">
+            <div className="flex-1 min-w-0">
+              <strong className="text-rose-100">Database Sync Notice:</strong> {syncError}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void refreshFromSupabase()}
+                className="px-2.5 py-1 rounded bg-rose-800/70 hover:bg-rose-700 text-white text-[11px] font-medium"
+              >
+                Retry Sync
+              </button>
+              <button
+                type="button"
+                onClick={clearSyncError}
+                aria-label="Dismiss error"
+                className="p-1 rounded hover:bg-rose-900/60 text-rose-300"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Top Bar */}
         <header className="h-16 border-b border-slate-800/80 bg-[#091222]/90 backdrop-blur-md px-4 sm:px-6 flex items-center justify-between gap-3 sticky top-0 z-30">

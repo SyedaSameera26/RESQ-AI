@@ -7,6 +7,7 @@ import {
   computeStockStatus,
   executeSwarmOrchestration,
 } from "@/lib/engines";
+import { isSupabaseConfigured, TableHealthStatus } from "@/lib/supabase";
 import { resqDataService } from "@/services/dataService";
 import {
   AppNotification,
@@ -40,6 +41,12 @@ export interface ActionResult<T = undefined> {
 interface ResqContextValue {
   state: ResqStoreState;
   hydrated: boolean;
+  loading: boolean;
+  syncError: string | null;
+  dataMode: "supabase" | "demo_local";
+  tableStatuses: TableHealthStatus[];
+  clearSyncError: () => void;
+  refreshFromSupabase: () => Promise<void>;
   toasts: ToastMessage[];
   dismissToast: (id: string) => void;
   pushToast: (toast: Omit<ToastMessage, "id">) => void;
@@ -47,9 +54,9 @@ interface ResqContextValue {
   // Incidents
   createIncident: (
     input: Omit<Incident, "id" | "reportedAt" | "priorityScore" | "mapX" | "mapY">
-  ) => ActionResult<Incident>;
-  updateIncident: (id: string, patch: Partial<Incident>) => ActionResult;
-  deleteIncident: (id: string) => ActionResult;
+  ) => Promise<ActionResult<Incident>>;
+  updateIncident: (id: string, patch: Partial<Incident>) => Promise<ActionResult>;
+  deleteIncident: (id: string) => Promise<ActionResult>;
 
   // Weather
   refreshSimulatedWeather: () => void;
@@ -57,24 +64,24 @@ interface ResqContextValue {
   // Inventory
   createSupplyItem: (
     input: Omit<SupplyItem, "id" | "availableStock" | "stockStatus">
-  ) => ActionResult<SupplyItem>;
-  updateSupplyItem: (id: string, patch: Partial<SupplyItem>) => ActionResult;
-  deleteSupplyItem: (id: string) => ActionResult;
-  adjustStock: (id: string, deltaTotal: number) => ActionResult;
-  reserveStock: (id: string, qty: number, referenceNote?: string) => ActionResult;
-  releaseReservation: (id: string, qty: number, referenceNote?: string) => ActionResult;
+  ) => Promise<ActionResult<SupplyItem>>;
+  updateSupplyItem: (id: string, patch: Partial<SupplyItem>) => Promise<ActionResult>;
+  deleteSupplyItem: (id: string) => Promise<ActionResult>;
+  adjustStock: (id: string, deltaTotal: number) => Promise<ActionResult>;
+  reserveStock: (id: string, qty: number, referenceNote?: string) => Promise<ActionResult>;
+  releaseReservation: (id: string, qty: number, referenceNote?: string) => Promise<ActionResult>;
 
   // Suppliers
-  createSupplier: (input: Omit<Supplier, "id" | "mapX" | "mapY">) => ActionResult<Supplier>;
-  updateSupplier: (id: string, patch: Partial<Supplier>) => ActionResult;
-  deleteSupplier: (id: string) => ActionResult;
+  createSupplier: (input: Omit<Supplier, "id" | "mapX" | "mapY">) => Promise<ActionResult<Supplier>>;
+  updateSupplier: (id: string, patch: Partial<Supplier>) => Promise<ActionResult>;
+  deleteSupplier: (id: string) => Promise<ActionResult>;
 
   // Fleet
   registerVehicle: (
     input: Omit<Vehicle, "id" | "assignedOrderId" | "mapX" | "mapY">
-  ) => ActionResult<Vehicle>;
-  updateVehicle: (id: string, patch: Partial<Vehicle>) => ActionResult;
-  updateVehicleStatus: (id: string, status: VehicleStatus) => ActionResult;
+  ) => Promise<ActionResult<Vehicle>>;
+  updateVehicle: (id: string, patch: Partial<Vehicle>) => Promise<ActionResult>;
+  updateVehicleStatus: (id: string, status: VehicleStatus) => Promise<ActionResult>;
 
   // Relief Orders
   createReliefOrder: (input: {
@@ -88,21 +95,21 @@ interface ResqContextValue {
     notes?: string;
     routeSummary?: string;
     initialStatus?: OrderStatus;
-  }) => ActionResult<ReliefOrder>;
+  }) => Promise<ActionResult<ReliefOrder>>;
   updatePendingOrder: (
     orderId: string,
     patch: { quantity?: number; supplierId?: string | null; destination?: string; priority?: SeverityLevel; notes?: string }
-  ) => ActionResult;
-  approveOrder: (orderId: string) => ActionResult;
-  rejectOrder: (orderId: string, reason?: string) => ActionResult;
-  assignVehicleToOrder: (orderId: string, vehicleId: string) => ActionResult;
-  dispatchOrder: (orderId: string, vehicleId?: string) => ActionResult;
-  updateOrderDeliveryStatus: (orderId: string, nextStatus: "In Transit" | "Delivered") => ActionResult;
-  cancelOrder: (orderId: string, reason?: string) => ActionResult;
+  ) => Promise<ActionResult>;
+  approveOrder: (orderId: string) => Promise<ActionResult>;
+  rejectOrder: (orderId: string, reason?: string) => Promise<ActionResult>;
+  assignVehicleToOrder: (orderId: string, vehicleId: string) => Promise<ActionResult>;
+  dispatchOrder: (orderId: string, vehicleId?: string) => Promise<ActionResult>;
+  updateOrderDeliveryStatus: (orderId: string, nextStatus: "In Transit" | "Delivered") => Promise<ActionResult>;
+  cancelOrder: (orderId: string, reason?: string) => Promise<ActionResult>;
 
   // AI Swarm
   runAiSwarm: (incidentId: string) => ActionResult<SwarmRunRecord>;
-  submitSwarmPlanAsOrder: (swarmId: string) => ActionResult<ReliefOrder>;
+  submitSwarmPlanAsOrder: (swarmId: string) => Promise<ActionResult<ReliefOrder>>;
 
   // Notifications & Settings
   markNotificationRead: (id: string) => void;
@@ -161,13 +168,13 @@ function appendNotification(
 export function ResqProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<ResqStoreState>(() => createSeedState());
   const [hydrated, setHydrated] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [dataMode, setDataMode] = useState<"supabase" | "demo_local">(
+    isSupabaseConfigured() ? "supabase" : "demo_local"
+  );
+  const [tableStatuses, setTableStatuses] = useState<TableHealthStatus[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-
-  useEffect(() => {
-    const loaded = resqDataService.loadState();
-    setState(loaded);
-    setHydrated(true);
-  }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -181,23 +188,60 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
     }, 4500);
   }, []);
 
+  const refreshFromSupabase = useCallback(async () => {
+    setLoading(true);
+    setSyncError(null);
+    try {
+      const report = await resqDataService.loadInitialData();
+      setState(report.state);
+      setDataMode(report.mode);
+      setTableStatuses(report.tableStatuses);
+      if (report.errors.length > 0) {
+        setSyncError(report.errors.join(" | "));
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load operational data.";
+      setSyncError(msg);
+    } finally {
+      setLoading(false);
+      setHydrated(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshFromSupabase();
+  }, [refreshFromSupabase]);
+
+  const clearSyncError = useCallback(() => setSyncError(null), []);
+
   const commit = useCallback((updater: (prev: ResqStoreState) => ResqStoreState) => {
     setState((prev) => {
       const next = updater(prev);
-      resqDataService.saveState(next);
+      resqDataService.saveLocalState(next);
       return next;
     });
   }, []);
 
+  const failDb = useCallback(
+    <T = undefined,>(title: string, error: string): ActionResult<T> => {
+      setSyncError(error);
+      pushToast({ title, description: error, variant: "error" });
+      return { ok: false, error };
+    },
+    [pushToast]
+  );
+
   // INCIDENTS
   const createIncident = useCallback(
-    (input: Omit<Incident, "id" | "reportedAt" | "priorityScore" | "mapX" | "mapY">) => {
+    async (
+      input: Omit<Incident, "id" | "reportedAt" | "priorityScore" | "mapX" | "mapY">
+    ): Promise<ActionResult<Incident>> => {
       const priorityScore = calculateIncidentPriorityScore(
         input.severity,
         input.peopleAffected,
         input.weatherRisk
       );
-      const newIncident: Incident = {
+      const draft: Incident = {
         ...input,
         id: `INC-${Math.floor(200 + Math.random() * 799)}`,
         reportedAt: new Date().toISOString(),
@@ -205,52 +249,64 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
         mapX: 40 + Math.floor(Math.random() * 45),
         mapY: 20 + Math.floor(Math.random() * 55),
       };
+
+      const dbRes = await resqDataService.insertEmergency(draft);
+      if (!dbRes.ok) {
+        return failDb("Failed to save incident", dbRes.error ?? "Database write rejected.");
+      }
+      const saved = dbRes.data ?? draft;
+
       commit((prev) => ({
         ...prev,
-        incidents: [newIncident, ...prev.incidents],
+        incidents: [saved, ...prev.incidents],
         notifications:
-          input.severity === "Critical" || input.severity === "High"
+          saved.severity === "Critical" || saved.severity === "High"
             ? appendNotification(
                 prev.notifications,
-                `${input.severity} Emergency Registered — ${input.location}`,
-                `${newIncident.id}: ${input.title} (${input.peopleAffected.toLocaleString()} affected).`,
-                input.severity === "Critical" ? "critical" : "warning",
+                `${saved.severity} Emergency Registered — ${saved.location}`,
+                `${saved.id}: ${saved.title} (${saved.peopleAffected.toLocaleString()} affected).`,
+                saved.severity === "Critical" ? "critical" : "warning",
                 "/emergencies",
-                newIncident.id
+                saved.id
               )
             : prev.notifications,
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
           "Incident",
-          `Created Incident ${newIncident.id}`,
-          `${newIncident.title} (${newIncident.severity}) in ${newIncident.location}`
+          `Created Incident ${saved.id}`,
+          `${saved.title} (${saved.severity}) in ${saved.location}`
         ),
       }));
       pushToast({
-        title: `Incident ${newIncident.id} created`,
-        description: `${newIncident.title} (Priority ${priorityScore})`,
+        title: `Incident ${saved.id} created`,
+        description: `${saved.title} (Priority ${saved.priorityScore})`,
         variant: "success",
       });
-      return { ok: true, data: newIncident };
+      return { ok: true, data: saved };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast]
   );
 
   const updateIncident = useCallback(
-    (id: string, patch: Partial<Incident>): ActionResult => {
+    async (id: string, patch: Partial<Incident>): Promise<ActionResult> => {
+      const existing = state.incidents.find((i) => i.id === id);
+      if (!existing) return { ok: false, error: "Incident not found." };
+      const merged: Incident = { ...existing, ...patch };
+      merged.priorityScore = calculateIncidentPriorityScore(
+        merged.severity,
+        merged.peopleAffected,
+        merged.weatherRisk
+      );
+
+      const dbRes = await resqDataService.updateEmergency(id, merged);
+      if (!dbRes.ok) {
+        return failDb(`Failed to update ${id}`, dbRes.error ?? "Database update rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
-        incidents: prev.incidents.map((inc) => {
-          if (inc.id !== id) return inc;
-          const merged = { ...inc, ...patch };
-          merged.priorityScore = calculateIncidentPriorityScore(
-            merged.severity,
-            merged.peopleAffected,
-            merged.weatherRisk
-          );
-          return merged;
-        }),
+        incidents: prev.incidents.map((inc) => (inc.id === id ? merged : inc)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -262,11 +318,16 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: `Incident ${id} updated`, variant: "success" });
       return { ok: true };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast, state.incidents]
   );
 
   const deleteIncident = useCallback(
-    (id: string): ActionResult => {
+    async (id: string): Promise<ActionResult> => {
+      const dbRes = await resqDataService.deleteEmergency(id);
+      if (!dbRes.ok) {
+        return failDb(`Failed to delete ${id}`, dbRes.error ?? "Database delete rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
         incidents: prev.incidents.filter((inc) => inc.id !== id),
@@ -275,13 +336,13 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
           prev.settings.operatorName,
           "Incident",
           `Deleted Incident ${id}`,
-          `Removed incident record ${id} from demo workspace`
+          `Removed incident record ${id}`
         ),
       }));
       pushToast({ title: `Incident ${id} deleted`, variant: "info" });
       return { ok: true };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast]
   );
 
   // WEATHER
@@ -320,7 +381,9 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
 
   // INVENTORY
   const createSupplyItem = useCallback(
-    (input: Omit<SupplyItem, "id" | "availableStock" | "stockStatus">): ActionResult<SupplyItem> => {
+    async (
+      input: Omit<SupplyItem, "id" | "availableStock" | "stockStatus">
+    ): Promise<ActionResult<SupplyItem>> => {
       if (input.totalStock < 0 || input.reservedStock < 0) {
         return { ok: false, error: "Stock values cannot be negative." };
       }
@@ -328,35 +391,42 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: "Reserved stock cannot exceed total stock." };
       }
       const available = input.totalStock - input.reservedStock;
-      const newItem: SupplyItem = {
+      const draft: SupplyItem = {
         ...input,
         id: `SUP-${Math.floor(11 + Math.random() * 88)}`,
         availableStock: available,
         stockStatus: computeStockStatus(available, input.minThreshold),
       };
+
+      const dbRes = await resqDataService.insertInventoryItem(draft);
+      if (!dbRes.ok) {
+        return failDb("Failed to add inventory item", dbRes.error ?? "Database write rejected.");
+      }
+      const saved = dbRes.data ?? draft;
+
       commit((prev) => ({
         ...prev,
-        inventory: [newItem, ...prev.inventory],
+        inventory: [saved, ...prev.inventory],
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
           "Inventory",
-          `Added Supply Item ${newItem.id}`,
-          `${newItem.name} (${newItem.availableStock} ${newItem.unit} available)`
+          `Added Supply Item ${saved.id}`,
+          `${saved.name} (${saved.availableStock} ${saved.unit} available)`
         ),
       }));
       pushToast({
-        title: `Added ${newItem.name}`,
-        description: `${newItem.availableStock} ${newItem.unit} available`,
+        title: `Added ${saved.name}`,
+        description: `${saved.availableStock} ${saved.unit} available`,
         variant: "success",
       });
-      return { ok: true, data: newItem };
+      return { ok: true, data: saved };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast]
   );
 
   const updateSupplyItem = useCallback(
-    (id: string, patch: Partial<SupplyItem>): ActionResult => {
+    async (id: string, patch: Partial<SupplyItem>): Promise<ActionResult> => {
       const target = state.inventory.find((i) => i.id === id);
       if (!target) return { ok: false, error: "Supply item not found." };
       const total = patch.totalStock ?? target.totalStock;
@@ -369,20 +439,23 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: "Reserved stock cannot exceed total stock." };
       }
       const available = total - reserved;
+      const updated: SupplyItem = {
+        ...target,
+        ...patch,
+        totalStock: total,
+        reservedStock: reserved,
+        availableStock: available,
+        stockStatus: computeStockStatus(available, threshold),
+      };
+
+      const dbRes = await resqDataService.updateInventoryItem(id, updated);
+      if (!dbRes.ok) {
+        return failDb(`Failed to update ${id}`, dbRes.error ?? "Database update rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
-        inventory: prev.inventory.map((item) =>
-          item.id === id
-            ? {
-                ...item,
-                ...patch,
-                totalStock: total,
-                reservedStock: reserved,
-                availableStock: available,
-                stockStatus: computeStockStatus(available, threshold),
-              }
-            : item
-        ),
+        inventory: prev.inventory.map((item) => (item.id === id ? updated : item)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -394,11 +467,16 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: `Supply ${id} updated`, variant: "success" });
       return { ok: true };
     },
-    [commit, pushToast, state.inventory]
+    [commit, failDb, pushToast, state.inventory]
   );
 
   const deleteSupplyItem = useCallback(
-    (id: string): ActionResult => {
+    async (id: string): Promise<ActionResult> => {
+      const dbRes = await resqDataService.deleteInventoryItem(id);
+      if (!dbRes.ok) {
+        return failDb(`Failed to delete ${id}`, dbRes.error ?? "Database delete rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
         inventory: prev.inventory.filter((i) => i.id !== id),
@@ -413,11 +491,11 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: `Supply item ${id} deleted`, variant: "info" });
       return { ok: true };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast]
   );
 
   const adjustStock = useCallback(
-    (id: string, deltaTotal: number): ActionResult => {
+    async (id: string, deltaTotal: number): Promise<ActionResult> => {
       const target = state.inventory.find((i) => i.id === id);
       if (!target) return { ok: false, error: "Supply item not found." };
       const nextTotal = target.totalStock + deltaTotal;
@@ -425,18 +503,21 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: "Total stock cannot drop below currently reserved stock." };
       }
       const nextAvail = nextTotal - target.reservedStock;
+      const updated: SupplyItem = {
+        ...target,
+        totalStock: nextTotal,
+        availableStock: nextAvail,
+        stockStatus: computeStockStatus(nextAvail, target.minThreshold),
+      };
+
+      const dbRes = await resqDataService.updateInventoryItem(id, updated);
+      if (!dbRes.ok) {
+        return failDb("Stock adjustment failed", dbRes.error ?? "Database update rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
-        inventory: prev.inventory.map((i) =>
-          i.id === id
-            ? {
-                ...i,
-                totalStock: nextTotal,
-                availableStock: nextAvail,
-                stockStatus: computeStockStatus(nextAvail, i.minThreshold),
-              }
-            : i
-        ),
+        inventory: prev.inventory.map((i) => (i.id === id ? updated : i)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -452,11 +533,11 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: true };
     },
-    [commit, pushToast, state.inventory]
+    [commit, failDb, pushToast, state.inventory]
   );
 
   const reserveStock = useCallback(
-    (id: string, qty: number, referenceNote?: string): ActionResult => {
+    async (id: string, qty: number, referenceNote?: string): Promise<ActionResult> => {
       if (qty <= 0) return { ok: false, error: "Reservation quantity must be positive." };
       const target = state.inventory.find((i) => i.id === id);
       if (!target) return { ok: false, error: "Supply item not found." };
@@ -473,14 +554,21 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       }
       const nextReserved = target.reservedStock + qty;
       const nextAvail = target.totalStock - nextReserved;
-      const nextStatus = computeStockStatus(nextAvail, target.minThreshold);
+      const updated: SupplyItem = {
+        ...target,
+        reservedStock: nextReserved,
+        availableStock: nextAvail,
+        stockStatus: computeStockStatus(nextAvail, target.minThreshold),
+      };
+
+      const dbRes = await resqDataService.updateInventoryItem(id, updated);
+      if (!dbRes.ok) {
+        return failDb("Reservation failed", dbRes.error ?? "Database update rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
-        inventory: prev.inventory.map((i) =>
-          i.id === id
-            ? { ...i, reservedStock: nextReserved, availableStock: nextAvail, stockStatus: nextStatus }
-            : i
-        ),
+        inventory: prev.inventory.map((i) => (i.id === id ? updated : i)),
         notifications:
           nextAvail < target.minThreshold
             ? appendNotification(
@@ -507,11 +595,11 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: true };
     },
-    [commit, pushToast, state.inventory]
+    [commit, failDb, pushToast, state.inventory]
   );
 
   const releaseReservation = useCallback(
-    (id: string, qty: number, referenceNote?: string): ActionResult => {
+    async (id: string, qty: number, referenceNote?: string): Promise<ActionResult> => {
       if (qty <= 0) return { ok: false, error: "Release quantity must be positive." };
       const target = state.inventory.find((i) => i.id === id);
       if (!target) return { ok: false, error: "Supply item not found." };
@@ -523,18 +611,21 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       }
       const nextReserved = target.reservedStock - qty;
       const nextAvail = target.totalStock - nextReserved;
+      const updated: SupplyItem = {
+        ...target,
+        reservedStock: nextReserved,
+        availableStock: nextAvail,
+        stockStatus: computeStockStatus(nextAvail, target.minThreshold),
+      };
+
+      const dbRes = await resqDataService.updateInventoryItem(id, updated);
+      if (!dbRes.ok) {
+        return failDb("Release failed", dbRes.error ?? "Database update rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
-        inventory: prev.inventory.map((i) =>
-          i.id === id
-            ? {
-                ...i,
-                reservedStock: nextReserved,
-                availableStock: nextAvail,
-                stockStatus: computeStockStatus(nextAvail, i.minThreshold),
-              }
-            : i
-        ),
+        inventory: prev.inventory.map((i) => (i.id === id ? updated : i)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -550,40 +641,56 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: true };
     },
-    [commit, pushToast, state.inventory]
+    [commit, failDb, pushToast, state.inventory]
   );
 
   // SUPPLIERS
   const createSupplier = useCallback(
-    (input: Omit<Supplier, "id" | "mapX" | "mapY">): ActionResult<Supplier> => {
-      const sup: Supplier = {
+    async (input: Omit<Supplier, "id" | "mapX" | "mapY">): Promise<ActionResult<Supplier>> => {
+      const draft: Supplier = {
         ...input,
         id: `SPL-${Math.floor(10 + Math.random() * 89)}`,
         mapX: 35 + Math.floor(Math.random() * 50),
         mapY: 22 + Math.floor(Math.random() * 52),
       };
+
+      const dbRes = await resqDataService.insertSupplier(draft);
+      if (!dbRes.ok) {
+        return failDb("Failed to add supplier", dbRes.error ?? "Database write rejected.");
+      }
+      const saved = dbRes.data ?? draft;
+
       commit((prev) => ({
         ...prev,
-        suppliers: [sup, ...prev.suppliers],
+        suppliers: [saved, ...prev.suppliers],
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
           "Supplier",
-          `Added Supplier ${sup.id}`,
-          `${sup.name} (${sup.location})`
+          `Added Supplier ${saved.id}`,
+          `${saved.name} (${saved.location})`
         ),
       }));
-      pushToast({ title: `Supplier ${sup.name} added`, variant: "success" });
-      return { ok: true, data: sup };
+      pushToast({ title: `Supplier ${saved.name} added`, variant: "success" });
+      return { ok: true, data: saved };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast]
   );
 
   const updateSupplier = useCallback(
-    (id: string, patch: Partial<Supplier>): ActionResult => {
+    async (id: string, patch: Partial<Supplier>): Promise<ActionResult> => {
+      const existing = state.suppliers.find((s) => s.id === id);
+      if (!existing) return { ok: false, error: "Supplier not found." };
+      const updated = { ...existing, ...patch };
+
+      const dbRes = await resqDataService.updateSupplier(id, updated);
+      if (!dbRes.ok) {
+        return failDb(`Failed to update ${id}`, dbRes.error ?? "Database update rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
-        suppliers: prev.suppliers.map((s) => (s.id === id ? { ...s, ...patch } : s)),
+        suppliers: prev.suppliers.map((s) => (s.id === id ? updated : s)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -595,11 +702,16 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: `Supplier ${id} updated`, variant: "success" });
       return { ok: true };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast, state.suppliers]
   );
 
   const deleteSupplier = useCallback(
-    (id: string): ActionResult => {
+    async (id: string): Promise<ActionResult> => {
+      const dbRes = await resqDataService.deleteSupplier(id);
+      if (!dbRes.ok) {
+        return failDb(`Failed to delete ${id}`, dbRes.error ?? "Database delete rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
         suppliers: prev.suppliers.filter((s) => s.id !== id),
@@ -614,41 +726,59 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: `Supplier ${id} deleted`, variant: "info" });
       return { ok: true };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast]
   );
 
   // FLEET
   const registerVehicle = useCallback(
-    (input: Omit<Vehicle, "id" | "assignedOrderId" | "mapX" | "mapY">): ActionResult<Vehicle> => {
-      const veh: Vehicle = {
+    async (
+      input: Omit<Vehicle, "id" | "assignedOrderId" | "mapX" | "mapY">
+    ): Promise<ActionResult<Vehicle>> => {
+      const draft: Vehicle = {
         ...input,
         id: `VEH-${Math.floor(31 + Math.random() * 68)}`,
         assignedOrderId: null,
         mapX: 40 + Math.floor(Math.random() * 44),
         mapY: 24 + Math.floor(Math.random() * 50),
       };
+
+      const dbRes = await resqDataService.insertFleetVehicle(draft);
+      if (!dbRes.ok) {
+        return failDb("Failed to register vehicle", dbRes.error ?? "Database write rejected.");
+      }
+      const saved = dbRes.data ?? draft;
+
       commit((prev) => ({
         ...prev,
-        fleet: [veh, ...prev.fleet],
+        fleet: [saved, ...prev.fleet],
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
           "Fleet",
-          `Registered Vehicle ${veh.callSign}`,
-          `${veh.type} (${veh.capacityUnits} unit cap) at ${veh.currentLocation}`
+          `Registered Vehicle ${saved.callSign}`,
+          `${saved.type} (${saved.capacityUnits} unit cap) at ${saved.currentLocation}`
         ),
       }));
-      pushToast({ title: `Vehicle ${veh.callSign} registered`, variant: "success" });
-      return { ok: true, data: veh };
+      pushToast({ title: `Vehicle ${saved.callSign} registered`, variant: "success" });
+      return { ok: true, data: saved };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast]
   );
 
   const updateVehicle = useCallback(
-    (id: string, patch: Partial<Vehicle>): ActionResult => {
+    async (id: string, patch: Partial<Vehicle>): Promise<ActionResult> => {
+      const existing = state.fleet.find((v) => v.id === id);
+      if (!existing) return { ok: false, error: "Vehicle not found." };
+      const updated = { ...existing, ...patch };
+
+      const dbRes = await resqDataService.updateFleetVehicle(id, updated);
+      if (!dbRes.ok) {
+        return failDb(`Failed to update ${id}`, dbRes.error ?? "Database update rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
-        fleet: prev.fleet.map((v) => (v.id === id ? { ...v, ...patch } : v)),
+        fleet: prev.fleet.map((v) => (v.id === id ? updated : v)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -660,22 +790,28 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: `Vehicle ${id} updated`, variant: "success" });
       return { ok: true };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast, state.fleet]
   );
 
   const updateVehicleStatus = useCallback(
-    (id: string, status: VehicleStatus): ActionResult => {
+    async (id: string, status: VehicleStatus): Promise<ActionResult> => {
+      const existing = state.fleet.find((v) => v.id === id);
+      if (!existing) return { ok: false, error: "Vehicle not found." };
+      const updated: Vehicle = {
+        ...existing,
+        status,
+        assignedOrderId:
+          status === "Available" || status === "Maintenance" ? null : existing.assignedOrderId,
+      };
+
+      const dbRes = await resqDataService.updateFleetVehicle(id, updated);
+      if (!dbRes.ok) {
+        return failDb(`Failed to update ${id}`, dbRes.error ?? "Database update rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
-        fleet: prev.fleet.map((v) =>
-          v.id === id
-            ? {
-                ...v,
-                status,
-                assignedOrderId: status === "Available" || status === "Maintenance" ? null : v.assignedOrderId,
-              }
-            : v
-        ),
+        fleet: prev.fleet.map((v) => (v.id === id ? updated : v)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -687,12 +823,12 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: `Vehicle status updated to ${status}`, variant: "info" });
       return { ok: true };
     },
-    [commit, pushToast]
+    [commit, failDb, pushToast, state.fleet]
   );
 
   // RELIEF ORDERS
   const createReliefOrder = useCallback(
-    (input: {
+    async (input: {
       incidentId: string;
       supplyItemId: string;
       quantity: number;
@@ -703,7 +839,7 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       notes?: string;
       routeSummary?: string;
       initialStatus?: OrderStatus;
-    }): ActionResult<ReliefOrder> => {
+    }): Promise<ActionResult<ReliefOrder>> => {
       const incident = state.incidents.find((i) => i.id === input.incidentId);
       if (!incident) return { ok: false, error: "Selected incident not found." };
       const supply = state.inventory.find((s) => s.id === input.supplyItemId);
@@ -726,7 +862,7 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       const orderId = `ORD-2026-${Math.floor(110 + Math.random() * 889)}`;
       const status: OrderStatus = input.initialStatus ?? "Awaiting Approval";
 
-      const newOrder: ReliefOrder = {
+      const draftOrder: ReliefOrder = {
         id: orderId,
         incidentId: incident.id,
         incidentTitle: incident.title,
@@ -761,61 +897,87 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
         ],
       };
 
-      commit((prev) => {
-        const nextInventory = prev.inventory.map((item) => {
-          if (item.id !== supply.id) return item;
-          const nextReserved = item.reservedStock + input.quantity;
-          const nextAvail = item.totalStock - nextReserved;
-          return {
-            ...item,
-            reservedStock: nextReserved,
-            availableStock: nextAvail,
-            stockStatus: computeStockStatus(nextAvail, item.minThreshold),
-          };
-        });
-        const nextFleet = vehicle
-          ? prev.fleet.map((v) =>
-              v.id === vehicle.id ? { ...v, status: "Assigned" as const, assignedOrderId: orderId } : v
-            )
-          : prev.fleet;
-        return {
-          ...prev,
-          inventory: nextInventory,
-          fleet: nextFleet,
-          orders: [newOrder, ...prev.orders],
-          notifications: appendNotification(
-            prev.notifications,
-            `Relief Order ${orderId} Awaiting Approval`,
-            `${input.quantity} ${supply.unit} of ${supply.name} reserved for ${newOrder.destination}.`,
-            "info",
-            "/orders",
-            orderId
-          ),
-          auditLogs: appendAudit(
-            prev.auditLogs,
-            prev.settings.operatorName,
-            "Order",
-            `Created Relief Order ${orderId}`,
-            `Reserved ${input.quantity} ${supply.unit} (${supply.name}) for ${incident.id}`
-          ),
+      const orderDbRes = await resqDataService.insertReliefOrder(draftOrder);
+      if (!orderDbRes.ok) {
+        return failDb("Failed to create relief order", orderDbRes.error ?? "Database write rejected.");
+      }
+      const savedOrder = orderDbRes.data ?? draftOrder;
+
+      const nextReserved = supply.reservedStock + input.quantity;
+      const nextAvail = supply.totalStock - nextReserved;
+      const updatedSupply: SupplyItem = {
+        ...supply,
+        reservedStock: nextReserved,
+        availableStock: nextAvail,
+        stockStatus: computeStockStatus(nextAvail, supply.minThreshold),
+      };
+      const invDbRes = await resqDataService.updateInventoryItem(supply.id, updatedSupply);
+      if (!invDbRes.ok && invDbRes.error) {
+        setSyncError(invDbRes.error);
+      }
+
+      if (vehicle) {
+        const updatedVeh: Vehicle = {
+          ...vehicle,
+          status: "Assigned",
+          assignedOrderId: savedOrder.id,
         };
-      });
+        const vehDbRes = await resqDataService.updateFleetVehicle(vehicle.id, updatedVeh);
+        if (!vehDbRes.ok && vehDbRes.error) {
+          setSyncError(vehDbRes.error);
+        }
+      }
+
+      commit((prev) => ({
+        ...prev,
+        inventory: prev.inventory.map((item) => (item.id === supply.id ? updatedSupply : item)),
+        fleet: vehicle
+          ? prev.fleet.map((v) =>
+              v.id === vehicle.id ? { ...v, status: "Assigned" as const, assignedOrderId: savedOrder.id } : v
+            )
+          : prev.fleet,
+        orders: [savedOrder, ...prev.orders],
+        notifications: appendNotification(
+          prev.notifications,
+          `Relief Order ${savedOrder.id} Awaiting Approval`,
+          `${input.quantity} ${supply.unit} of ${supply.name} reserved for ${savedOrder.destination}.`,
+          "info",
+          "/orders",
+          savedOrder.id
+        ),
+        auditLogs: appendAudit(
+          prev.auditLogs,
+          prev.settings.operatorName,
+          "Order",
+          `Created Relief Order ${savedOrder.id}`,
+          `Reserved ${input.quantity} ${supply.unit} (${supply.name}) for ${incident.id}`
+        ),
+      }));
 
       pushToast({
-        title: `Relief Order ${orderId} created`,
+        title: `Relief Order ${savedOrder.id} created`,
         description: `Reserved ${input.quantity} ${supply.unit}. Awaiting human approval.`,
         variant: "success",
       });
-      return { ok: true, data: newOrder };
+      return { ok: true, data: savedOrder };
     },
-    [commit, pushToast, state.fleet, state.incidents, state.inventory, state.settings.operatorName, state.suppliers]
+    [
+      commit,
+      failDb,
+      pushToast,
+      state.fleet,
+      state.incidents,
+      state.inventory,
+      state.settings.operatorName,
+      state.suppliers,
+    ]
   );
 
   const updatePendingOrder = useCallback(
-    (
+    async (
       orderId: string,
       patch: { quantity?: number; supplierId?: string | null; destination?: string; priority?: SeverityLevel; notes?: string }
-    ): ActionResult => {
+    ): Promise<ActionResult> => {
       const order = state.orders.find((o) => o.id === orderId);
       if (!order) return { ok: false, error: "Order not found." };
       if (!["Pending", "Analysing", "Awaiting Approval"].includes(order.status)) {
@@ -842,6 +1004,43 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
           : undefined;
       const now = new Date().toISOString();
 
+      const updatedOrder: ReliefOrder = {
+        ...order,
+        destination: patch.destination ?? order.destination,
+        priority: patch.priority ?? order.priority,
+        notes: patch.notes ?? order.notes,
+        supplierId: nextSupplier === undefined ? order.supplierId : nextSupplier?.id ?? null,
+        supplierName: nextSupplier === undefined ? order.supplierName : nextSupplier?.name ?? null,
+        items: order.items.map((it, idx) => (idx === 0 ? { ...it, quantity: nextQty } : it)),
+        updatedAt: now,
+        timeline: [
+          ...order.timeline,
+          {
+            status: "Note",
+            timestamp: now,
+            actor: state.settings.operatorName,
+            note: `Edited order details (qty: ${nextQty})`,
+          },
+        ],
+      };
+
+      const orderDbRes = await resqDataService.updateReliefOrder(orderId, updatedOrder);
+      if (!orderDbRes.ok) {
+        return failDb(`Failed to update ${orderId}`, orderDbRes.error ?? "Database update rejected.");
+      }
+
+      if (supply && qtyDelta !== 0) {
+        const nextReserved = supply.reservedStock + qtyDelta;
+        const nextAvail = supply.totalStock - nextReserved;
+        const updatedSupply: SupplyItem = {
+          ...supply,
+          reservedStock: nextReserved,
+          availableStock: nextAvail,
+          stockStatus: computeStockStatus(nextAvail, supply.minThreshold),
+        };
+        await resqDataService.updateInventoryItem(supply.id, updatedSupply);
+      }
+
       commit((prev) => ({
         ...prev,
         inventory:
@@ -858,29 +1057,7 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
                 };
               })
             : prev.inventory,
-        orders: prev.orders.map((o) =>
-          o.id === orderId
-            ? {
-                ...o,
-                destination: patch.destination ?? o.destination,
-                priority: patch.priority ?? o.priority,
-                notes: patch.notes ?? o.notes,
-                supplierId: nextSupplier === undefined ? o.supplierId : nextSupplier?.id ?? null,
-                supplierName: nextSupplier === undefined ? o.supplierName : nextSupplier?.name ?? null,
-                items: o.items.map((it, idx) => (idx === 0 ? { ...it, quantity: nextQty } : it)),
-                updatedAt: now,
-                timeline: [
-                  ...o.timeline,
-                  {
-                    status: "Note",
-                    timestamp: now,
-                    actor: prev.settings.operatorName,
-                    note: `Edited order details (qty: ${nextQty})`,
-                  },
-                ],
-              }
-            : o
-        ),
+        orders: prev.orders.map((o) => (o.id === orderId ? updatedOrder : o)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -893,39 +1070,42 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: `Order ${orderId} updated`, variant: "success" });
       return { ok: true };
     },
-    [commit, pushToast, state.inventory, state.orders, state.suppliers]
+    [commit, failDb, pushToast, state.inventory, state.orders, state.settings.operatorName, state.suppliers]
   );
 
   const approveOrder = useCallback(
-    (orderId: string): ActionResult => {
+    async (orderId: string): Promise<ActionResult> => {
       const order = state.orders.find((o) => o.id === orderId);
       if (!order) return { ok: false, error: "Order not found." };
       if (!["Pending", "Analysing", "Awaiting Approval"].includes(order.status)) {
         return { ok: false, error: `Order in status "${order.status}" cannot be approved.` };
       }
       const now = new Date().toISOString();
+      const updatedOrder: ReliefOrder = {
+        ...order,
+        status: "Approved",
+        approvedBy: state.settings.operatorName,
+        approvedAt: now,
+        updatedAt: now,
+        timeline: [
+          ...order.timeline,
+          {
+            status: "Approved",
+            timestamp: now,
+            actor: state.settings.operatorName,
+            note: "Human Duty Officer approval granted",
+          },
+        ],
+      };
+
+      const dbRes = await resqDataService.updateReliefOrder(orderId, updatedOrder);
+      if (!dbRes.ok) {
+        return failDb(`Failed to approve ${orderId}`, dbRes.error ?? "Database update rejected.");
+      }
+
       commit((prev) => ({
         ...prev,
-        orders: prev.orders.map((o) =>
-          o.id === orderId
-            ? {
-                ...o,
-                status: "Approved",
-                approvedBy: prev.settings.operatorName,
-                approvedAt: now,
-                updatedAt: now,
-                timeline: [
-                  ...o.timeline,
-                  {
-                    status: "Approved",
-                    timestamp: now,
-                    actor: prev.settings.operatorName,
-                    note: "Human Duty Officer approval granted",
-                  },
-                ],
-              }
-            : o
-        ),
+        orders: prev.orders.map((o) => (o.id === orderId ? updatedOrder : o)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -941,17 +1121,56 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: true };
     },
-    [commit, pushToast, state.orders]
+    [commit, failDb, pushToast, state.orders, state.settings.operatorName]
   );
 
   const rejectOrder = useCallback(
-    (orderId: string, reason = "Rejected by Duty Officer"): ActionResult => {
+    async (orderId: string, reason = "Rejected by Duty Officer"): Promise<ActionResult> => {
       const order = state.orders.find((o) => o.id === orderId);
       if (!order) return { ok: false, error: "Order not found." };
       if (["Delivered", "Rejected", "Cancelled"].includes(order.status)) {
         return { ok: false, error: `Cannot reject order in status "${order.status}".` };
       }
       const now = new Date().toISOString();
+      const updatedOrder: ReliefOrder = {
+        ...order,
+        status: "Rejected",
+        updatedAt: now,
+        timeline: [
+          ...order.timeline,
+          { status: "Rejected", timestamp: now, actor: state.settings.operatorName, note: reason },
+        ],
+      };
+
+      const dbRes = await resqDataService.updateReliefOrder(orderId, updatedOrder);
+      if (!dbRes.ok) {
+        return failDb(`Failed to reject ${orderId}`, dbRes.error ?? "Database update rejected.");
+      }
+
+      for (const item of state.inventory) {
+        const match = order.items.find((it) => it.supplyItemId === item.id);
+        if (match) {
+          const nextReserved = Math.max(0, item.reservedStock - match.quantity);
+          const nextAvail = item.totalStock - nextReserved;
+          await resqDataService.updateInventoryItem(item.id, {
+            ...item,
+            reservedStock: nextReserved,
+            availableStock: nextAvail,
+            stockStatus: computeStockStatus(nextAvail, item.minThreshold),
+          });
+        }
+      }
+      if (order.vehicleId) {
+        const veh = state.fleet.find((v) => v.id === order.vehicleId);
+        if (veh) {
+          await resqDataService.updateFleetVehicle(veh.id, {
+            ...veh,
+            status: "Available",
+            assignedOrderId: null,
+          });
+        }
+      }
+
       commit((prev) => ({
         ...prev,
         inventory: prev.inventory.map((item) => {
@@ -971,19 +1190,7 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
               v.id === order.vehicleId ? { ...v, status: "Available", assignedOrderId: null } : v
             )
           : prev.fleet,
-        orders: prev.orders.map((o) =>
-          o.id === orderId
-            ? {
-                ...o,
-                status: "Rejected",
-                updatedAt: now,
-                timeline: [
-                  ...o.timeline,
-                  { status: "Rejected", timestamp: now, actor: prev.settings.operatorName, note: reason },
-                ],
-              }
-            : o
-        ),
+        orders: prev.orders.map((o) => (o.id === orderId ? updatedOrder : o)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -995,11 +1202,11 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: `Order ${orderId} rejected`, description: "Inventory reservation released.", variant: "warning" });
       return { ok: true };
     },
-    [commit, pushToast, state.orders]
+    [commit, failDb, pushToast, state.fleet, state.inventory, state.orders, state.settings.operatorName]
   );
 
   const assignVehicleToOrder = useCallback(
-    (orderId: string, vehicleId: string): ActionResult => {
+    async (orderId: string, vehicleId: string): Promise<ActionResult> => {
       const order = state.orders.find((o) => o.id === orderId);
       if (!order) return { ok: false, error: "Order not found." };
       const vehicle = state.fleet.find((v) => v.id === vehicleId);
@@ -1008,6 +1215,43 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: `Vehicle ${vehicle.callSign} is currently ${vehicle.status}.` };
       }
       const now = new Date().toISOString();
+      const updatedOrder: ReliefOrder = {
+        ...order,
+        vehicleId: vehicle.id,
+        vehicleCallSign: vehicle.callSign,
+        updatedAt: now,
+        timeline: [
+          ...order.timeline,
+          {
+            status: "Note",
+            timestamp: now,
+            actor: state.settings.operatorName,
+            note: `Assigned vehicle ${vehicle.callSign} (${vehicle.type})`,
+          },
+        ],
+      };
+
+      const dbRes = await resqDataService.updateReliefOrder(orderId, updatedOrder);
+      if (!dbRes.ok) {
+        return failDb("Vehicle assignment failed", dbRes.error ?? "Database update rejected.");
+      }
+
+      if (order.vehicleId && order.vehicleId !== vehicleId) {
+        const prevVeh = state.fleet.find((v) => v.id === order.vehicleId);
+        if (prevVeh) {
+          await resqDataService.updateFleetVehicle(prevVeh.id, {
+            ...prevVeh,
+            status: "Available",
+            assignedOrderId: null,
+          });
+        }
+      }
+      await resqDataService.updateFleetVehicle(vehicle.id, {
+        ...vehicle,
+        status: "Assigned",
+        assignedOrderId: orderId,
+      });
+
       commit((prev) => ({
         ...prev,
         fleet: prev.fleet.map((v) => {
@@ -1019,25 +1263,7 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
           }
           return v;
         }),
-        orders: prev.orders.map((o) =>
-          o.id === orderId
-            ? {
-                ...o,
-                vehicleId: vehicle.id,
-                vehicleCallSign: vehicle.callSign,
-                updatedAt: now,
-                timeline: [
-                  ...o.timeline,
-                  {
-                    status: "Note",
-                    timestamp: now,
-                    actor: prev.settings.operatorName,
-                    note: `Assigned vehicle ${vehicle.callSign} (${vehicle.type})`,
-                  },
-                ],
-              }
-            : o
-        ),
+        orders: prev.orders.map((o) => (o.id === orderId ? updatedOrder : o)),
         notifications: appendNotification(
           prev.notifications,
           `Vehicle Assigned — ${vehicle.callSign}`,
@@ -1057,11 +1283,11 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: `Assigned ${vehicle.callSign} to ${orderId}`, variant: "success" });
       return { ok: true };
     },
-    [commit, pushToast, state.fleet, state.orders]
+    [commit, failDb, pushToast, state.fleet, state.orders, state.settings.operatorName]
   );
 
   const dispatchOrder = useCallback(
-    (orderId: string, vehicleId?: string): ActionResult => {
+    async (orderId: string, vehicleId?: string): Promise<ActionResult> => {
       const order = state.orders.find((o) => o.id === orderId);
       if (!order) return { ok: false, error: "Order not found." };
       if (order.status !== "Approved") {
@@ -1080,31 +1306,40 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       }
 
       const now = new Date().toISOString();
+      const updatedOrder: ReliefOrder = {
+        ...order,
+        status: "Dispatched",
+        vehicleId: vehicle.id,
+        vehicleCallSign: vehicle.callSign,
+        updatedAt: now,
+        timeline: [
+          ...order.timeline,
+          {
+            status: "Dispatched",
+            timestamp: now,
+            actor: state.settings.operatorName,
+            note: `Dispatched with ${vehicle.callSign}`,
+          },
+        ],
+      };
+
+      const dbRes = await resqDataService.updateReliefOrder(orderId, updatedOrder);
+      if (!dbRes.ok) {
+        return failDb(`Dispatch failed for ${orderId}`, dbRes.error ?? "Database update rejected.");
+      }
+
+      await resqDataService.updateFleetVehicle(vehicle.id, {
+        ...vehicle,
+        status: "Assigned",
+        assignedOrderId: orderId,
+      });
+
       commit((prev) => ({
         ...prev,
         fleet: prev.fleet.map((v) =>
           v.id === vehicle.id ? { ...v, status: "Assigned", assignedOrderId: orderId } : v
         ),
-        orders: prev.orders.map((o) =>
-          o.id === orderId
-            ? {
-                ...o,
-                status: "Dispatched",
-                vehicleId: vehicle.id,
-                vehicleCallSign: vehicle.callSign,
-                updatedAt: now,
-                timeline: [
-                  ...o.timeline,
-                  {
-                    status: "Dispatched",
-                    timestamp: now,
-                    actor: prev.settings.operatorName,
-                    note: `Dispatched with ${vehicle.callSign}`,
-                  },
-                ],
-              }
-            : o
-        ),
+        orders: prev.orders.map((o) => (o.id === orderId ? updatedOrder : o)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -1120,11 +1355,11 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: true };
     },
-    [commit, pushToast, state.fleet, state.orders]
+    [commit, failDb, pushToast, state.fleet, state.orders, state.settings.operatorName]
   );
 
   const updateOrderDeliveryStatus = useCallback(
-    (orderId: string, nextStatus: "In Transit" | "Delivered"): ActionResult => {
+    async (orderId: string, nextStatus: "In Transit" | "Delivered"): Promise<ActionResult> => {
       const order = state.orders.find((o) => o.id === orderId);
       if (!order) return { ok: false, error: "Order not found." };
 
@@ -1136,6 +1371,59 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       }
 
       const now = new Date().toISOString();
+      const updatedOrder: ReliefOrder = {
+        ...order,
+        status: nextStatus,
+        updatedAt: now,
+        timeline: [
+          ...order.timeline,
+          {
+            status: nextStatus,
+            timestamp: now,
+            actor: state.settings.operatorName,
+            note:
+              nextStatus === "In Transit"
+                ? `${order.vehicleCallSign ?? "Convoy"} en route to ${order.destination}`
+                : `Delivery confirmed at ${order.destination}`,
+          },
+        ],
+      };
+
+      const dbRes = await resqDataService.updateReliefOrder(orderId, updatedOrder);
+      if (!dbRes.ok) {
+        return failDb(`Status update failed for ${orderId}`, dbRes.error ?? "Database update rejected.");
+      }
+
+      if (nextStatus === "Delivered") {
+        for (const item of state.inventory) {
+          const match = order.items.find((it) => it.supplyItemId === item.id);
+          if (match) {
+            const nextTotal = Math.max(0, item.totalStock - match.quantity);
+            const nextReserved = Math.max(0, item.reservedStock - match.quantity);
+            const nextAvail = Math.max(0, nextTotal - nextReserved);
+            await resqDataService.updateInventoryItem(item.id, {
+              ...item,
+              totalStock: nextTotal,
+              reservedStock: nextReserved,
+              availableStock: nextAvail,
+              stockStatus: computeStockStatus(nextAvail, item.minThreshold),
+            });
+          }
+        }
+      }
+
+      if (order.vehicleId) {
+        const veh = state.fleet.find((v) => v.id === order.vehicleId);
+        if (veh) {
+          await resqDataService.updateFleetVehicle(
+            veh.id,
+            nextStatus === "In Transit"
+              ? { ...veh, status: "In Transit" }
+              : { ...veh, status: "Available", assignedOrderId: null, currentLocation: order.destination }
+          );
+        }
+      }
+
       commit((prev) => {
         const nextInventory =
           nextStatus === "Delivered"
@@ -1174,27 +1462,7 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
           ...prev,
           inventory: nextInventory,
           fleet: nextFleet,
-          orders: prev.orders.map((o) =>
-            o.id === orderId
-              ? {
-                  ...o,
-                  status: nextStatus,
-                  updatedAt: now,
-                  timeline: [
-                    ...o.timeline,
-                    {
-                      status: nextStatus,
-                      timestamp: now,
-                      actor: prev.settings.operatorName,
-                      note:
-                        nextStatus === "In Transit"
-                          ? `${o.vehicleCallSign ?? "Convoy"} en route to ${o.destination}`
-                          : `Delivery confirmed at ${o.destination}`,
-                    },
-                  ],
-                }
-              : o
-          ),
+          orders: prev.orders.map((o) => (o.id === orderId ? updatedOrder : o)),
           notifications:
             nextStatus === "Delivered"
               ? appendNotification(
@@ -1223,11 +1491,11 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: true };
     },
-    [commit, pushToast, state.orders]
+    [commit, failDb, pushToast, state.fleet, state.inventory, state.orders, state.settings.operatorName]
   );
 
   const cancelOrder = useCallback(
-    (orderId: string, reason = "Cancelled by operator"): ActionResult => {
+    async (orderId: string, reason = "Cancelled by operator"): Promise<ActionResult> => {
       const order = state.orders.find((o) => o.id === orderId);
       if (!order) return { ok: false, error: "Order not found." };
       if (["Delivered", "Cancelled", "Rejected"].includes(order.status)) {
@@ -1235,6 +1503,45 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       }
 
       const now = new Date().toISOString();
+      const updatedOrder: ReliefOrder = {
+        ...order,
+        status: "Cancelled",
+        updatedAt: now,
+        timeline: [
+          ...order.timeline,
+          { status: "Cancelled", timestamp: now, actor: state.settings.operatorName, note: reason },
+        ],
+      };
+
+      const dbRes = await resqDataService.updateReliefOrder(orderId, updatedOrder);
+      if (!dbRes.ok) {
+        return failDb(`Failed to cancel ${orderId}`, dbRes.error ?? "Database update rejected.");
+      }
+
+      for (const item of state.inventory) {
+        const match = order.items.find((it) => it.supplyItemId === item.id);
+        if (match) {
+          const nextReserved = Math.max(0, item.reservedStock - match.quantity);
+          const nextAvail = item.totalStock - nextReserved;
+          await resqDataService.updateInventoryItem(item.id, {
+            ...item,
+            reservedStock: nextReserved,
+            availableStock: nextAvail,
+            stockStatus: computeStockStatus(nextAvail, item.minThreshold),
+          });
+        }
+      }
+      if (order.vehicleId) {
+        const veh = state.fleet.find((v) => v.id === order.vehicleId);
+        if (veh) {
+          await resqDataService.updateFleetVehicle(veh.id, {
+            ...veh,
+            status: "Available",
+            assignedOrderId: null,
+          });
+        }
+      }
+
       commit((prev) => ({
         ...prev,
         inventory: prev.inventory.map((item) => {
@@ -1254,19 +1561,7 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
               v.id === order.vehicleId ? { ...v, status: "Available", assignedOrderId: null } : v
             )
           : prev.fleet,
-        orders: prev.orders.map((o) =>
-          o.id === orderId
-            ? {
-                ...o,
-                status: "Cancelled",
-                updatedAt: now,
-                timeline: [
-                  ...o.timeline,
-                  { status: "Cancelled", timestamp: now, actor: prev.settings.operatorName, note: reason },
-                ],
-              }
-            : o
-        ),
+        orders: prev.orders.map((o) => (o.id === orderId ? updatedOrder : o)),
         auditLogs: appendAudit(
           prev.auditLogs,
           prev.settings.operatorName,
@@ -1283,7 +1578,7 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: true };
     },
-    [commit, pushToast, state.orders]
+    [commit, failDb, pushToast, state.fleet, state.inventory, state.orders, state.settings.operatorName]
   );
 
   // AI SWARM
@@ -1322,7 +1617,7 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
   );
 
   const submitSwarmPlanAsOrder = useCallback(
-    (swarmId: string): ActionResult<ReliefOrder> => {
+    async (swarmId: string): Promise<ActionResult<ReliefOrder>> => {
       const run = state.swarmHistory.find((s) => s.id === swarmId);
       if (!run) return { ok: false, error: "Swarm run record not found." };
       if (run.proposedOrderId) {
@@ -1341,7 +1636,7 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: `Insufficient available stock for ${supply.name}.` };
       }
 
-      const res = createReliefOrder({
+      const res = await createReliefOrder({
         incidentId: run.incidentId,
         supplyItemId: supply.id,
         quantity: qty,
@@ -1405,20 +1700,30 @@ export function ResqProvider({ children }: { children: React.ReactNode }) {
   );
 
   const resetDemoData = useCallback(() => {
-    const fresh = resqDataService.resetState();
+    const fresh = resqDataService.resetLocalState();
     setState(fresh);
-    pushToast({
-      title: "Demo data reset",
-      description: "Restored original seeded dataset (12 emergencies, 8,450 units, 28 vehicles).",
-      variant: "info",
-    });
-  }, [pushToast]);
+    if (dataMode === "supabase") {
+      void refreshFromSupabase();
+    } else {
+      pushToast({
+        title: "Demo data reset",
+        description: "Restored original seeded dataset (12 emergencies, 8,450 units, 28 vehicles).",
+        variant: "info",
+      });
+    }
+  }, [dataMode, pushToast, refreshFromSupabase]);
 
   return (
     <ResqContext.Provider
       value={{
         state,
         hydrated,
+        loading,
+        syncError,
+        dataMode,
+        tableStatuses,
+        clearSyncError,
+        refreshFromSupabase,
         toasts,
         dismissToast,
         pushToast,

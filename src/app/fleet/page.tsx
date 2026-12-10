@@ -42,6 +42,7 @@ export default function FleetPage() {
   const [assignModal, setAssignModal] = useState<Vehicle | null>(null);
   const [targetOrderId, setTargetOrderId] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -119,26 +120,39 @@ export default function FleetPage() {
     setModalOpen(true);
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const parsed = vehicleSchema.safeParse(form);
     if (!parsed.success) {
       setFormError(parsed.error.issues[0]?.message ?? "Invalid vehicle details.");
       return;
     }
-    if (editing) {
-      updateVehicle(editing.id, parsed.data);
-    } else {
-      registerVehicle(parsed.data);
+    setSaving(true);
+    try {
+      const res = editing
+        ? await updateVehicle(editing.id, parsed.data)
+        : await registerVehicle(parsed.data);
+      if (!res.ok) {
+        setFormError(res.error ?? "Failed to save vehicle.");
+        return;
+      }
+      setModalOpen(false);
+    } finally {
+      setSaving(false);
     }
-    setModalOpen(false);
   };
 
-  const handleAssign = (e: React.FormEvent) => {
+  const handleAssign = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!assignModal || !targetOrderId) return;
-    const res = assignVehicleToOrder(targetOrderId, assignModal.id);
-    if (res.ok) setAssignModal(null);
+    setSaving(true);
+    try {
+      const res = await assignVehicleToOrder(targetOrderId, assignModal.id);
+      if (res.ok) setAssignModal(null);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const activeCount = state.fleet.filter((v) => v.status !== "Maintenance").length;
@@ -438,9 +452,10 @@ export default function FleetPage() {
             </button>
             <button
               type="submit"
-              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold"
+              disabled={saving}
+              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-semibold"
             >
-              {editing ? "Save Vehicle" : "Register Vehicle"}
+              {saving ? "Saving..." : editing ? "Save Vehicle" : "Register Vehicle"}
             </button>
           </div>
         </form>

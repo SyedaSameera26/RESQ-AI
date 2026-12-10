@@ -72,6 +72,7 @@ export default function EmergenciesPage() {
   const [editingIncident, setEditingIncident] = useState<Incident | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Incident | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -132,8 +133,9 @@ export default function EmergenciesPage() {
     setModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const parsed = incidentSchema.safeParse(form);
     if (!parsed.success) {
       setFormError(parsed.error.issues[0]?.message ?? "Invalid incident fields.");
@@ -157,12 +159,19 @@ export default function EmergenciesPage() {
       ],
     };
 
-    if (editingIncident) {
-      updateIncident(editingIncident.id, payload);
-    } else {
-      createIncident(payload);
+    setSaving(true);
+    try {
+      const res = editingIncident
+        ? await updateIncident(editingIncident.id, payload)
+        : await createIncident(payload);
+      if (!res.ok) {
+        setFormError(res.error ?? "Failed to save incident.");
+        return;
+      }
+      setModalOpen(false);
+    } finally {
+      setSaving(false);
     }
-    setModalOpen(false);
   };
 
   const filteredIncidents = useMemo(() => {
@@ -603,9 +612,10 @@ export default function EmergenciesPage() {
             </button>
             <button
               type="submit"
-              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold"
+              disabled={saving}
+              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-semibold"
             >
-              {editingIncident ? "Save Changes" : "Register Incident"}
+              {saving ? "Saving..." : editingIncident ? "Save Changes" : "Register Incident"}
             </button>
           </div>
         </form>

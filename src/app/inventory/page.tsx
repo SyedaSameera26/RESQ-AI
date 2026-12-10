@@ -68,6 +68,7 @@ export default function InventoryPage() {
     warehouse: "Central Hub — Vijayawada",
   });
   const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -133,41 +134,50 @@ export default function InventoryPage() {
     setModalOpen(true);
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const parsed = supplyItemSchema.safeParse(form);
     if (!parsed.success) {
       setFormError(parsed.error.issues[0]?.message ?? "Invalid inventory input.");
       return;
     }
-    const res = editing
-      ? updateSupplyItem(editing.id, parsed.data)
-      : createSupplyItem(parsed.data);
-    if (!res.ok) {
-      setFormError(res.error ?? "Failed to save item.");
-      return;
+    setSaving(true);
+    try {
+      const res = editing
+        ? await updateSupplyItem(editing.id, parsed.data)
+        : await createSupplyItem(parsed.data);
+      if (!res.ok) {
+        setFormError(res.error ?? "Failed to save item.");
+        return;
+      }
+      setModalOpen(false);
+    } finally {
+      setSaving(false);
     }
-    setModalOpen(false);
   };
 
-  const handleStockAction = (e: React.FormEvent) => {
+  const handleStockAction = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!actionModal) return;
     setActionError(null);
-    const qty = Number(actionQty);
-    let res;
-    if (actionModal.mode === "increase") {
-      res = adjustStock(actionModal.item.id, qty);
-    } else if (actionModal.mode === "reserve") {
-      res = reserveStock(actionModal.item.id, qty);
-    } else {
-      res = releaseReservation(actionModal.item.id, qty);
+    setSaving(true);
+    try {
+      const qty = Number(actionQty);
+      const res =
+        actionModal.mode === "increase"
+          ? await adjustStock(actionModal.item.id, qty)
+          : actionModal.mode === "reserve"
+            ? await reserveStock(actionModal.item.id, qty)
+            : await releaseReservation(actionModal.item.id, qty);
+      if (!res.ok) {
+        setActionError(res.error ?? "Operation rejected.");
+        return;
+      }
+      setActionModal(null);
+    } finally {
+      setSaving(false);
     }
-    if (!res.ok) {
-      setActionError(res.error ?? "Operation rejected.");
-      return;
-    }
-    setActionModal(null);
   };
 
   return (
